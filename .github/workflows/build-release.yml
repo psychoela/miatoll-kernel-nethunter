@@ -103,16 +103,18 @@ jobs:
           sed -i '/^[[:space:]]*select MT7601U[[:space:]]*$/d' nethunter/Kconfig
           make "${MARGS[@]}" ${{ inputs.defconfig }}
 
-          # MT76 driver (MT7612U, backported from 4.19) is built DIRECTLY into the kernel (=y),
-          # so there is no extra .ko to insmod. Only enabled if the source exists.
+          # MT76 driver (MT7612U, backported from 4.19) is built as a loadable module,
+          # so userland tools (e.g. Wifit3's modprobe.d blacklist) can prevent the
+          # kernel from auto-binding it. Only enabled if the source exists.
           MT76_SRC=0
           if [ -d drivers/net/wireless/mediatek/mt76 ]; then MT76_SRC=1; fi
           echo "MT76_SRC=$MT76_SRC" >> "$GITHUB_ENV"
 
-          # MT7601U stays a module; MT76X2U (MT7612U) is built-in (selects MT76_CORE/USB/COMMON)
+          # MT7601U and MT76X2U (MT7612U) are both loadable modules now
+          # (MT76X2U selects MT76_CORE/USB/COMMON, which follow it to =m too)
           scripts/config --file out/.config -e MODULES -e MODULE_UNLOAD -d MODULE_SIG_FORCE -e MAC80211 -e WLAN_VENDOR_MEDIATEK -m MT7601U -d LLVM_POLLY
           if [ "$MT76_SRC" = 1 ]; then
-            scripts/config --file out/.config -e MT76X2U
+            scripts/config --file out/.config -m MT76X2U
           else
             echo "WARNING: drivers/net/wireless/mediatek/mt76 missing -> MT7612U (mt76x2u) skipped. An MT76 driver backport is required."
           fi
@@ -123,17 +125,17 @@ jobs:
           echo "=== Wireless modules diagnosis ==="
           grep -E "CONFIG_MT7601U=|CONFIG_MT76X2U=|CONFIG_MT76_CORE=|CONFIG_MT76_USB=|CONFIG_MT76X2_COMMON=" out/.config || true
           if [ "$MT76_SRC" = 1 ]; then
-            grep -q "^CONFIG_MT76X2U=y" out/.config || { echo "CONFIG_MT76X2U is not enabled (check USB/MAC80211 dependencies)"; exit 1; }
+            grep -q "^CONFIG_MT76X2U=m" out/.config || { echo "CONFIG_MT76X2U is not set as a module (check USB/MAC80211 dependencies)"; exit 1; }
           fi
 
           make -k -j$(nproc) "${MARGS[@]}"
           make -j$(nproc) "${MARGS[@]}" modules
           ccache -s || true
 
-          # Make sure the module file was produced
+          # Make sure the module files were produced
           find out -name mt7601u.ko | grep -q . || { echo "mt7601u.ko was not produced"; exit 1; }
           if [ "$MT76_SRC" = 1 ]; then
-            grep -aq "mt76x2u" out/arch/arm64/boot/Image || { echo "mt76x2u driver not found in Image"; exit 1; }
+            find out -name mt76x2u.ko | grep -q . || { echo "mt76x2u.ko was not produced"; exit 1; }
           fi
 
       - name: Pack flashable zip (AnyKernel3)
@@ -163,8 +165,10 @@ jobs:
           cp out/arch/arm64/boot/dtbo.img ak/dtbo.img
 
           # Put kernel modules (.ko) into AnyKernel3
+          # mt76x2u now also needs its mt76 core/usb/common dependency modules
           mkdir -p ak/modules/system/lib/modules
-          find out -name "mt7601u.ko" | while read -r mod; do
+          find out \( -name "mt7601u.ko" -o -name "mt76.ko" -o -name "mt76-usb.ko" \
+                      -o -name "mt76x2-common.ko" -o -name "mt76x2u.ko" \) | while read -r mod; do
             if [ -f "$mod" ]; then
               cp "$mod" ak/modules/system/lib/modules/
             fi
@@ -185,8 +189,9 @@ jobs:
           (cd ak && zip -q -r -9 ../dist/$NAME.zip . -x '.*')
           cp out/.config dist/config.txt
 
-          # Copy module for external inspection if needed
+          # Copy modules for external inspection if needed
           cp "$(find out -name mt7601u.ko | head -n1)" dist/mt7601u.ko || true
+          cp "$(find out -name mt76x2u.ko | head -n1)" dist/mt76x2u.ko || true
 
           ls -l dist
 
@@ -268,12 +273,13 @@ jobs:
             echo
             echo "### Notes"
             echo "- MT7601U is a loadable module, included in the zip under system/lib/modules."
-            echo "- MT7612U (mt76x2u) is built into the kernel image; it needs its firmware (mt7662u.bin, mt7662u_rom_patch.bin), provided by a Magisk firmware module unless bundled in the repo's firmware folder."
+            echo "- MT7612U (mt76x2u) is now also a loadable module (mt76x2u.ko, with its mt76/mt76-usb/mt76x2-common dependency modules), included in the zip under system/lib/modules. It needs its firmware (mt7662u.bin, mt7662u_rom_patch.bin), provided by a Magisk firmware module unless bundled in the repo's firmware folder."
+            echo "- Because mt76x2u is a module (not built-in), userland tools that blacklist it via /etc/modprobe.d (e.g. Wifit3's \"blacklist mt76x2u\" + \"install mt76x2u /bin/true\") now actually prevent the kernel from auto-binding the adapter, as intended."
             echo
             echo "### Files"
             echo "- AnyKernel3 zip (Image, dtb, dtbo, modules): flash via recovery / kernel flasher"
             echo "- config.txt: .config used for this build"
-            echo "- mt7601u.ko: MT7601U module for manual inspection"
+            echo "- mt7601u.ko, mt76x2u.ko: modules for manual inspection"
             echo
             echo "This is a **test** release."
           } >> notes.md
